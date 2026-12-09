@@ -17,6 +17,7 @@ import io.github.krax1337.gsync.watch.SavedWatch
 import io.github.krax1337.gsync.watch.SyncRecord
 import io.github.krax1337.gsync.watch.Watch
 import io.github.krax1337.gsync.watch.decode
+import io.github.krax1337.gsync.watch.diagnosticReport
 import io.github.krax1337.gsync.watch.encode
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -94,6 +95,24 @@ class WatchStoreTest {
         assertEquals(6482, stored[intPreferencesKey("${second.address}/steps")])
         assertEquals(null, stored[intPreferencesKey("${first.address}/steps")])
         assertEquals(listOf(null, 6482), read.watches.map { it.steps })
+    }
+
+    @Test
+    fun `a failed first sync survives restart and a later successful sync`() {
+        val failure = "Last failed sync: 2026-12-08T10:45:00Z trigger=AUTO_SYNC\n+5123ms write callback timeout"
+        val saved = Saved(listOf(SavedWatch(first, lastFailedSync = failure), SavedWatch(second)))
+        val prefs = mutablePreferencesOf()
+        encode(saved, prefs)
+        val restored = decode(prefs)
+        assertEquals("${first.name}\n$failure", restored.watch(first.address)?.diagnosticReport())
+        assertEquals(null, restored.watch(second.address)?.diagnosticReport())
+
+        val success = "timing trigger=CONNECT"
+        encode(restored.with(first.address) { it.copy(syncData = listOf(success)) }, prefs)
+        assertEquals(
+            "${first.name}\n$failure\nLast successful sync:\n$success",
+            decode(prefs).watch(first.address)?.diagnosticReport(),
+        )
     }
 
     @Test

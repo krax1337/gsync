@@ -19,14 +19,14 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
-/** What the watch sent at the last sync, as text to copy into a bug report. */
+/** Sync diagnostics to copy into a bug report. */
 @Composable
 internal fun DiagnosticsScreen(padding: PaddingValues, diagnostics: String?, onBack: () -> Unit) {
     Column(modifier = Modifier.fillMaxSize().padding(padding)) {
         PageTopBar(title = "Diagnostics", onBack = onBack)
         ScreenColumn(PaddingValues(0.dp)) {
             Text(
-                text = "How the last sync was timed, the clock tables the watch sent and its settings. " +
+                text = "The latest failed sync and the timing and clock tables from the last successful sync. " +
                     "Attach this to a bug report. It includes the coordinates of the home city.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

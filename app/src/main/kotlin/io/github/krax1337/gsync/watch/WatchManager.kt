@@ -56,6 +56,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
+import java.time.Instant
 import java.time.ZoneId
 
 /**
@@ -192,8 +193,11 @@ class WatchManager(private val context: Context) : WatchActions {
 
     override fun syncNow() {
         whileConnected { peer ->
-            refreshClock()
-            syncTime(peer, Trigger.CONNECT)
+            traceSync(peer) { trace ->
+                trace.trigger = Trigger.CONNECT
+                refreshClock()
+                syncTime(peer, Trigger.CONNECT)
+            }
         }
     }
 
@@ -303,16 +307,20 @@ class WatchManager(private val context: Context) : WatchActions {
             link.value = Link(peer.address, LinkState.SYNCING)
             var ringingSinceMs: Long? = null
             val trigger = exchange.withLock {
-                val trigger = peer.session.hello()
-                error.value = null
-                if (trigger == Trigger.FIND_PHONE && store.saved.first().phoneFinderEnabled) {
-                    ring(peer)
-                    if (finder.ringing.value) ringingSinceMs = SystemClock.elapsedRealtime()
+                val trigger = traceSync(peer) { trace ->
+                    val reason = peer.session.hello()
+                    trace.trigger = reason
+                    error.value = null
+                    if (reason == Trigger.FIND_PHONE && store.saved.first().phoneFinderEnabled) {
+                        ring(peer)
+                        if (finder.ringing.value) ringingSinceMs = SystemClock.elapsedRealtime()
+                    }
+                    // Edits first: the watch may hang up as soon as an automatic sync has its time.
+                    pushPending(peer)
+                    withTimeoutOrNull(NTP_WAIT_MS) { ntp.await() }
+                    syncTime(peer, reason)
+                    reason
                 }
-                // Edits first: the watch may hang up as soon as an automatic sync has its time.
-                pushPending(peer)
-                withTimeoutOrNull(NTP_WAIT_MS) { ntp.await() }
-                syncTime(peer, trigger)
                 try {
                     pull(peer)
                 } catch (_: LinkLostException) {
@@ -342,6 +350,27 @@ class WatchManager(private val context: Context) : WatchActions {
             connected = null
             gatt?.close()
             if (wakeLock.isHeld) wakeLock.release()
+        }
+    }
+
+    /** Keep a failed clock exchange available after subsequent successful connections. */
+    private suspend fun <T> traceSync(peer: Connected, block: suspend (SyncTrace) -> T): T {
+        val trace = SyncTrace(Instant.now(), SystemClock::elapsedRealtime)
+        peer.gatt.syncTrace = trace
+        try {
+            return block(trace)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val report = trace.failure(e)
+            try {
+                update(peer) { it.copy(lastFailedSync = report) }
+            } catch (storageError: IOException) {
+                e.addSuppressed(storageError)
+            }
+            throw e
+        } finally {
+            peer.gatt.syncTrace = null
         }
     }
 
@@ -518,7 +547,7 @@ private fun toState(saved: Saved, live: Live, update: AppUpdate): WatchState {
         faceChoice = current?.faceChoice ?: FaceChoice.AUTOMATIC,
         homeCity = current?.homeCity,
         worldCities = current?.worldCities.orEmpty(),
-        diagnostics = current?.syncData?.takeIf { it.isNotEmpty() }?.let { (listOf(current.watch.name) + it).joinToString("\n") },
+        diagnostics = current?.diagnosticReport(),
         phoneFinderEnabled = saved.phoneFinderEnabled,
         finderRinging = live.finderRinging,
         update = update,

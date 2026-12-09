@@ -14,6 +14,7 @@ import io.github.krax1337.gsync.protocol.Feature
 import io.github.krax1337.gsync.protocol.ProtocolException
 import io.github.krax1337.gsync.protocol.toHex
 import io.github.krax1337.gsync.protocol.u
+import io.github.krax1337.gsync.watch.SyncTrace
 import io.github.krax1337.gsync.watch.WatchLink
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
@@ -61,6 +62,9 @@ class GattLink private constructor() : WatchLink, AutoCloseable {
     private val recordPieces = Channel<ByteArray>(Channel.UNLIMITED)
     private val subscriptions = Channel<Int>(Channel.UNLIMITED)
     private val operation = Mutex()
+
+    @Volatile
+    internal var syncTrace: SyncTrace? = null
 
     /** Characteristics still waiting to have their notifications switched on. */
     private val toSubscribe = ArrayDeque<BluetoothGattCharacteristic>()
@@ -146,6 +150,14 @@ class GattLink private constructor() : WatchLink, AutoCloseable {
     }
 
     private suspend fun send(characteristic: BluetoothGattCharacteristic, bytes: ByteArray, writeType: Int) {
+        val trace = syncTrace
+        if (trace != null) {
+            val channel = characteristic.uuid.toString().substring(4, 8)
+            val opcode = if (characteristic.uuid == FEATURE || characteristic.uuid == REQUEST) {
+                bytes.firstOrNull()?.toUByte()?.toString(16)?.padStart(2, '0')
+            } else null
+            trace.event("submit char=$channel opcode=${opcode ?: "-"} bytes=${bytes.size}")
+        }
         var started = gatt.writeCharacteristic(characteristic, bytes, writeType)
         // Android lets one write at a time through to a device, whichever app it comes from: with
         // another watch app on the phone talking to the same watch, ours has to wait its turn.
@@ -155,9 +167,13 @@ class GattLink private constructor() : WatchLink, AutoCloseable {
             waitedMs += BUSY_RETRY_MS
             started = gatt.writeCharacteristic(characteristic, bytes, writeType)
         }
+        trace?.event("submit result=$started busy_wait_ms=$waitedMs")
         if (started != BluetoothStatusCodes.SUCCESS) throw LinkLostException("Write refused by Bluetooth stack ($started)")
         val status = withTimeoutOrNull(BLOCK_TIMEOUT_MS) { writeAcks.receive() }
-            ?: throw LinkLostException("Write of ${bytes.size} bytes was not acknowledged")
+            ?: run {
+                trace?.event("write callback timeout")
+                throw LinkLostException("Write of ${bytes.size} bytes was not acknowledged")
+            }
         if (status != BluetoothGatt.GATT_SUCCESS) throw ProtocolException("Watch refused ${bytes.take(2).toByteArray().toHex()}… (status $status)")
     }
 
@@ -206,6 +222,7 @@ class GattLink private constructor() : WatchLink, AutoCloseable {
                 gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                 if (!gatt.discoverServices()) fail("Service discovery did not start")
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                syncTrace?.event("disconnected status=$status")
                 fail("Disconnected (status $status)")
             }
         }
@@ -252,6 +269,7 @@ class GattLink private constructor() : WatchLink, AutoCloseable {
         }
 
         override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            syncTrace?.event("write callback char=${characteristic.uuid.toString().substring(4, 8)} status=$status")
             writeAcks.trySend(status)
         }
     }
